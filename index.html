@@ -34,6 +34,7 @@
       const FADE = 10;
       const SKIP = 1.5;
       const WAIT = 8;
+      const SPOT = "for-mary:spot";
       const DIP = 0.35;
       const tracks = [
         {
@@ -145,6 +146,10 @@
       let gen = 0;
       let rewound = -Infinity;
       let settle = () => {};
+      let stopped = false;
+      let blocked = -1;
+      let cut = false;
+      let retry = 0;
 
       const active = () => decks[live];
       const idle = () => decks[1 - live];
@@ -156,7 +161,45 @@
         deck.el.src = encodeURI(tracks[k].src);
       }
 
-      load(decks[0], 0);
+      function recall() {
+        try {
+          const spot = JSON.parse(localStorage.getItem(SPOT));
+          const k = tracks.findIndex((t) => t.src === spot?.src);
+          if (k >= 0 && Number.isFinite(spot.time)) {
+            return { k, time: Math.max(0, spot.time - 2) };
+          }
+        } catch {}
+        return { k: 0, time: 0 };
+      }
+
+      let noted = 0;
+
+      function remember(now = false) {
+        if (!started) return;
+        const at = performance.now();
+        if (!now && at - noted < 5000) return;
+        noted = at;
+        try {
+          const spot = { src: tracks[current].src, time: active().el.currentTime };
+          localStorage.setItem(SPOT, JSON.stringify(spot));
+        } catch {}
+      }
+
+      function prefetch() {
+        const worker = navigator.serviceWorker?.controller;
+        if (!worker) return;
+        const next = tracks[(current + 1) % tracks.length];
+        worker.postMessage({ save: [encodeURI(next.src)] });
+      }
+
+      function stuck() {
+        cue.classList.add("show");
+      }
+
+      const spot = recall();
+      current = target = spot.k;
+      load(decks[0], current);
+      if (spot.time) decks[0].el.currentTime = spot.time;
 
       function nowPlaying({ title, artist }) {
         if (!session) return;
@@ -217,6 +260,7 @@
         const count = tracks.length;
         const base = target;
         let found = false;
+        let waited = false;
 
         next.el.pause();
         if (manual) slide(out.gain.gain, DIP * tracks[current].level, 0.4);
@@ -235,20 +279,31 @@
             found = true;
             break;
           }
-          if (ok === null || !next.el.error) break;
+          if (ok === null || !next.el.error) {
+            waited = true;
+            break;
+          }
         }
 
         if (!found) {
+          blocked = current;
           target = current;
           slide(out.gain.gain, tracks[current].level, 0.4);
           fading = false;
-          if (out.el.ended) crossfade();
+          if (out.el.ended || out.el.error) {
+            if (waited) setTimeout(() => run === gen && crossfade(), 3000);
+            else stuck();
+          }
           return;
         }
 
         live = 1 - live;
+        blocked = -1;
+        cue.classList.remove("show");
         nowPlaying(tracks[current]);
         position();
+        prefetch();
+        remember(true);
         ramp(next.gain.gain, rise, length, tracks[current].level);
         ramp(out.gain.gain, fall, length, out.gain.gain.value);
 
@@ -270,6 +325,10 @@
       }
 
       function pause() {
+        remember(true);
+        stopped = true;
+        cut = false;
+        clearTimeout(retry);
         held = decks.filter((d) => !d.el.paused);
         held.forEach((d) => d.el.pause());
         ctx.suspend();
@@ -277,6 +336,7 @@
       }
 
       function resume() {
+        stopped = false;
         ctx.resume();
         (held.length ? held : [active()]).forEach((d) => d.el.play());
         held = [];
@@ -323,9 +383,10 @@
         d.el.addEventListener("timeupdate", () => {
           if (d !== active() || !d.el.duration) return;
           if (fading) return settle();
+          remember();
           const left = d.el.duration - d.el.currentTime;
           if (left <= FADE + 30) load(idle(), (current + 1) % tracks.length);
-          if (left <= FADE) crossfade();
+          if (left <= FADE && blocked !== current) crossfade();
         });
         for (const type of ["ended", "error"]) {
           d.el.addEventListener(type, () => {
@@ -338,6 +399,47 @@
           });
         }
       });
+
+      const quiet = () => {
+        const { el } = active();
+        return ctx.state !== "running" || (el.paused && !el.ended);
+      };
+
+      async function revive() {
+        clearTimeout(retry);
+        if (!started || stopped || !cut) return;
+        if (!quiet()) {
+          cut = false;
+          return;
+        }
+        await ctx.resume().catch(() => {});
+        const { el } = active();
+        if (el.paused && !el.ended) await el.play().catch(() => {});
+        if (quiet()) {
+          retry = setTimeout(revive, 1000);
+          return;
+        }
+        cut = false;
+        if (session) session.playbackState = "playing";
+      }
+
+      ctx.addEventListener("statechange", () => {
+        if (!started || stopped || ctx.state === "running") return;
+        cut = true;
+        clearTimeout(retry);
+        retry = setTimeout(revive, 1000);
+      });
+
+      decks.forEach((d) => {
+        d.el.addEventListener("pause", () => {
+          if (!started || stopped || d !== active() || d.el.ended) return;
+          if (document.hidden || ctx.state !== "running") cut = true;
+        });
+      });
+
+      for (const type of ["pageshow", "focus", "pointerdown"]) {
+        addEventListener(type, revive);
+      }
 
       function begin() {
         if (started) return;
@@ -359,13 +461,30 @@
           .then(() => {
             started = true;
             cue.classList.remove("show");
-            first.gain.gain.value = tracks[0].level;
-            nowPlaying(tracks[0]);
+            first.gain.gain.value = tracks[current].level;
+            nowPlaying(tracks[current]);
             position();
+            prefetch();
             unlock.forEach((e) => removeEventListener(e, begin));
           })
-          .catch(() => {});
+          .catch(() => {
+            if (!first.el.error) return;
+            if (++misses >= tracks.length) return stuck();
+            current = target = (current + 1) % tracks.length;
+            load(first, current);
+            begin();
+          });
       }
+
+      let misses = 0;
+
+      cue.addEventListener("click", () => {
+        if (!started) return;
+        cue.classList.remove("show");
+        crossfade();
+      });
+
+      addEventListener("pagehide", () => remember(true));
 
       video.addEventListener("ended", () => video.classList.add("settled"));
 
@@ -466,8 +585,19 @@
       });
 
       document.addEventListener("visibilitychange", () => {
-        if (started && !held.length && !document.hidden) ctx.resume();
+        if (document.hidden) return remember(true);
+        if (started && !stopped) ctx.resume();
+        revive();
       });
+
+      if ("serviceWorker" in navigator) {
+        navigator.serviceWorker.register("sw.js").catch(() => {});
+        navigator.serviceWorker.ready.then(({ active: worker }) => {
+          const next = encodeURI(tracks[(current + 1) % tracks.length].src);
+          const urls = [video.currentSrc, ...decks.map((d) => d.el.src), next];
+          worker?.postMessage({ save: urls.filter(Boolean) });
+        });
+      }
 
       unlock.forEach((e) => addEventListener(e, begin));
       begin();
