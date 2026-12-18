@@ -62,17 +62,31 @@ async function slice(res, range) {
   });
 }
 
-self.addEventListener("message", (event) => {
-  const urls = Array.isArray(event.data?.save) ? event.data.save : [];
-  for (const raw of urls) {
-    const url = new URL(raw, self.registration.scope);
-    if (url.origin !== location.origin || !KEEP.test(url.pathname)) continue;
-    event.waitUntil(
-      caches.match(url.origin + url.pathname).then((hit) => {
-        if (!hit) return save(url.origin + url.pathname);
-      }),
-    );
+let queue = [];
+let filling = null;
+
+async function drain() {
+  while (queue.length) {
+    const key = queue.shift();
+    if (!(await caches.match(key))) await save(key);
   }
+}
+
+function keys(list) {
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const url = new URL(raw, self.registration.scope);
+    if (url.origin === location.origin && KEEP.test(url.pathname)) {
+      out.push(url.origin + url.pathname);
+    }
+  }
+  return out;
+}
+
+self.addEventListener("message", (event) => {
+  queue = [...keys(event.data?.save), ...keys(event.data?.fill)];
+  if (!filling) filling = drain().finally(() => (filling = null));
+  event.waitUntil(filling);
 });
 
 self.addEventListener("fetch", (event) => {

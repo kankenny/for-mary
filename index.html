@@ -35,6 +35,9 @@
       const SKIP = 1.5;
       const WAIT = 8;
       const SPOT = "for-mary:spot";
+      const IOS =
+        /iP(hone|od|ad)/.test(navigator.userAgent) ||
+        (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
       const DIP = 0.35;
       const tracks = [
         {
@@ -186,10 +189,15 @@
       }
 
       function prefetch() {
-        const worker = navigator.serviceWorker?.controller;
-        if (!worker) return;
-        const next = tracks[(current + 1) % tracks.length];
-        worker.postMessage({ save: [encodeURI(next.src)] });
+        if (!navigator.serviceWorker) return;
+        const count = tracks.length;
+        const ahead = navigator.connection?.saveData ? 1 : count;
+        const fill = Array.from({ length: ahead }, (_, n) =>
+          encodeURI(tracks[(current + 1 + n) % count].src),
+        );
+        navigator.serviceWorker.ready.then(({ active: worker }) => {
+          worker?.postMessage({ save: [video.currentSrc], fill });
+        });
       }
 
       function stuck() {
@@ -343,14 +351,47 @@
         if (session) session.playbackState = "playing";
       }
 
-      function skip(step) {
+      async function jump(step) {
+        const run = ++gen;
+        fading = false;
+        const deck = active();
+        const count = tracks.length;
+        idle().el.pause();
+        for (let n = 1; n < count; n++) {
+          const k = (((target + step * n) % count) + count) % count;
+          target = k;
+          load(deck, k);
+          deck.el.currentTime = 0;
+          deck.gain.gain.cancelScheduledValues(ctx.currentTime);
+          deck.gain.gain.value = tracks[k].level;
+          const ok = await start(deck.el);
+          if (run !== gen) return;
+          if (ok) {
+            current = k;
+            blocked = -1;
+            cue.classList.remove("show");
+            nowPlaying(tracks[k]);
+            position();
+            prefetch();
+            remember(true);
+            if (session) session.playbackState = "playing";
+            return;
+          }
+          if (ok === null || !deck.el.error) break;
+        }
+        target = current;
+        stuck();
+      }
+
+      function skip(step, remote = false) {
         if (!started) return;
         if (ctx.state !== "running") resume();
         eager = true;
+        if (remote && IOS) return jump(step);
         crossfade(step, SKIP, true);
       }
 
-      function back() {
+      function back(remote = false) {
         const { el } = active();
         const again = performance.now() - rewound < 5000;
         if (!fading && !again && el.currentTime > 3) {
@@ -358,7 +399,7 @@
           rewound = performance.now();
         } else {
           rewound = -Infinity;
-          skip(-1);
+          skip(-1, remote);
         }
       }
 
@@ -366,8 +407,8 @@
         const actions = {
           play: resume,
           pause,
-          nexttrack: () => skip(1),
-          previoustrack: back,
+          nexttrack: () => skip(1, true),
+          previoustrack: () => back(true),
           seekto: ({ seekTime }) => {
             active().el.currentTime = seekTime;
           },
@@ -460,6 +501,7 @@
           .play()
           .then(() => {
             started = true;
+            if (session) session.playbackState = "playing";
             cue.classList.remove("show");
             first.gain.gain.value = tracks[current].level;
             nowPlaying(tracks[current]);
@@ -592,11 +634,6 @@
 
       if ("serviceWorker" in navigator) {
         navigator.serviceWorker.register("sw.js").catch(() => {});
-        navigator.serviceWorker.ready.then(({ active: worker }) => {
-          const next = encodeURI(tracks[(current + 1) % tracks.length].src);
-          const urls = [video.currentSrc, ...decks.map((d) => d.el.src), next];
-          worker?.postMessage({ save: urls.filter(Boolean) });
-        });
       }
 
       unlock.forEach((e) => addEventListener(e, begin));
