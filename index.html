@@ -218,6 +218,13 @@
         });
       }
 
+      function sync() {
+        if (!session || stopped || active().el.paused) return;
+        nowPlaying(tracks[current]);
+        session.playbackState = "playing";
+        position();
+      }
+
       function position() {
         const { el } = active();
         if (!session?.setPositionState || !el.duration) return;
@@ -322,6 +329,7 @@
           done = true;
           out.el.pause();
           fading = false;
+          sync();
           if (active().el.error) return crossfade();
           if (eager) load(idle(), (current + 1) % count);
         };
@@ -434,11 +442,14 @@
             if (d === active() && started && !fading) crossfade();
           });
         }
-        for (const type of ["playing", "seeked", "durationchange"]) {
+        for (const type of ["seeked", "durationchange"]) {
           d.el.addEventListener(type, () => {
             if (d === active()) position();
           });
         }
+        d.el.addEventListener("playing", () => {
+          if (d === active()) sync();
+        });
       });
 
       const quiet = () => {
